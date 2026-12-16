@@ -1,9 +1,10 @@
 name: 每日股票分析
 
 on:
-  # 定时触发 - 每天北京时间 18:00 (UTC 10:00)
+  # 定时触发 - 每天北京时间 12:00 (UTC 04:00) 和 18:00 (UTC 10:00)
   schedule:
-    - cron: '0 10 * * 1-5'     # 周一到周五，UTC 10:00 = 北京时间 18:00
+    - cron: '0 4 * * *'        # 每天北京时间 12:00 (UTC 04:00)
+    - cron: '0 10 * * *'       # 每天北京时间 18:00 (UTC 10:00)
   
   # 手动触发
   workflow_dispatch:
@@ -347,6 +348,8 @@ jobs:
           LONGBRIDGE_PRINT_QUOTE_PACKAGES: ${{ vars.LONGBRIDGE_PRINT_QUOTE_PACKAGES || secrets.LONGBRIDGE_PRINT_QUOTE_PACKAGES }}
           # FXMacroData（Agent 宏观数据工具的可选授权；不设则仅使用公开 USD 数据）
           FXMACRODATA_API_KEY: ${{ secrets.FXMACRODATA_API_KEY }}
+          # Finnhub（美股行情与实时新闻增强）
+          FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
           
           # ==========================================
           # 搜索服务
@@ -456,19 +459,24 @@ jobs:
           # ==========================================
           # 避免直接写入 STOCK_LIST，保留同名 Environment variables 的 runner 环境值。
           STOCK_LIST_CONFIG: ${{ vars.STOCK_LIST || secrets.STOCK_LIST }}
-          MARKET_REVIEW_REGION: ${{ vars.MARKET_REVIEW_REGION || secrets.MARKET_REVIEW_REGION || 'cn' }}
+          MARKET_REVIEW_REGION: ${{ vars.MARKET_REVIEW_REGION || secrets.MARKET_REVIEW_REGION || 'us' }}
           MARKET_REVIEW_COLOR_SCHEME: ${{ vars.MARKET_REVIEW_COLOR_SCHEME || secrets.MARKET_REVIEW_COLOR_SCHEME || 'green_up' }}
+          # 美股热门科技 / 纳指100 / 标普500 异动股自动扫描配置
+          US_MOVER_SCAN_ENABLED: ${{ vars.US_MOVER_SCAN_ENABLED || secrets.US_MOVER_SCAN_ENABLED || 'true' }}
+          US_MOVER_TOP_N: ${{ vars.US_MOVER_TOP_N || secrets.US_MOVER_TOP_N || '6' }}
+          US_MOVER_MIN_ABS_PCT: ${{ vars.US_MOVER_MIN_ABS_PCT || secrets.US_MOVER_MIN_ABS_PCT || '2.0' }}
+          US_MOVER_LIVE_SCREENER: ${{ vars.US_MOVER_LIVE_SCREENER || secrets.US_MOVER_LIVE_SCREENER || 'true' }}
           
           # ==========================================
           # 运行配置 ⬅️ 新增！
           # ==========================================
-          REPORT_TYPE: ${{ vars.REPORT_TYPE || secrets.REPORT_TYPE || 'simple' }}
+          REPORT_TYPE: ${{ vars.REPORT_TYPE || secrets.REPORT_TYPE || 'full' }}
           REPORT_LANGUAGE: ${{ vars.REPORT_LANGUAGE || secrets.REPORT_LANGUAGE || '' }}
           REPORT_SHOW_LLM_MODEL: ${{ vars.REPORT_SHOW_LLM_MODEL || secrets.REPORT_SHOW_LLM_MODEL || 'true' }}
           SINGLE_STOCK_NOTIFY: ${{ vars.SINGLE_STOCK_NOTIFY || secrets.SINGLE_STOCK_NOTIFY || 'false' }}
           MARKET_REVIEW_ENABLED: ${{ vars.MARKET_REVIEW_ENABLED || secrets.MARKET_REVIEW_ENABLED || 'true' }}
           ANALYSIS_DELAY: ${{ vars.ANALYSIS_DELAY || secrets.ANALYSIS_DELAY || '0' }}
-          TRADING_DAY_CHECK_ENABLED: ${{ vars.TRADING_DAY_CHECK_ENABLED || secrets.TRADING_DAY_CHECK_ENABLED || 'true' }}
+          TRADING_DAY_CHECK_ENABLED: ${{ vars.TRADING_DAY_CHECK_ENABLED || secrets.TRADING_DAY_CHECK_ENABLED || 'false' }}
           
           # ==========================================
           # 系统配置
@@ -491,7 +499,26 @@ jobs:
           if [ -n "${STOCK_LIST_CONFIG:-}" ]; then
             export STOCK_LIST="$STOCK_LIST_CONFIG"
           elif [ -z "${STOCK_LIST:-}" ]; then
-            export STOCK_LIST="600519"
+            export STOCK_LIST="NVDA,AAPL,MSFT,TSLA"
+          fi
+
+          # 判断运行模式
+          MODE="${{ github.event.inputs.mode || 'full' }}"
+
+          # 自动扫描美股热门科技 / 纳指100 / 标普500 异动股，并合并进自选持仓列表
+          if [ "$MODE" != "market-only" ] && [ "${US_MOVER_SCAN_ENABLED,,}" = "true" ] && [ -f "scripts/scan_us_movers.py" ]; then
+            echo "🔎 正在扫描美股热门科技股 / 纳指100 / 标普500 异动股..."
+            MERGED_LIST=$(python scripts/scan_us_movers.py \
+              --base-stocks "$STOCK_LIST" \
+              --top-n "${US_MOVER_TOP_N:-6}" \
+              --min-abs-pct "${US_MOVER_MIN_ABS_PCT:-2.0}" \
+              --report-path "reports/us_movers_scan.md" || true)
+            if [ -n "$MERGED_LIST" ]; then
+              export STOCK_LIST="$MERGED_LIST"
+              echo "✅ 合并异动股后的最终分析清单: $STOCK_LIST"
+            else
+              echo "⚠️ 美股异动扫描未返回额外标的，继续按原始自选列表分析"
+            fi
           fi
 
           # 处理 LITELLM YAML 配置文件
@@ -503,12 +530,9 @@ jobs:
             echo "$LITELLM_CONFIG_YAML" > "$LITELLM_CONFIG"
             echo "✅ LITELLM 配置文件已写入: $LITELLM_CONFIG"
           fi
-
-          # 判断运行模式
-          MODE="${{ github.event.inputs.mode || 'full' }}"
           
           echo "=========================================="
-          echo "🚀 A股自选股智能分析系统"
+          echo "🚀 美股自选与异动智能分析系统"
           echo "=========================================="
           echo "⏰ 时间: $(TZ='Asia/Shanghai' date '+%Y-%m-%d %H:%M:%S')"
           echo "🎯 运行模式: $MODE"
@@ -546,6 +570,7 @@ jobs:
           echo "  TickPlus (recommended): $([ -n "$TICKPLUS_API_KEY" ] && echo '✅ 已配置' || echo '⚪ 未配置')"
           echo "  TickFlow:      $([ -n "$TICKFLOW_API_KEY" ] && echo '✅ 已配置' || echo '⚪ 未配置')"
           echo "  FXMacroData:   $([ -n "$FXMACRODATA_API_KEY" ] && echo '✅ 已配置' || echo '⚪ 未配置（仅公开 USD 数据）')"
+          echo "  Finnhub:       $([ -n "$FINNHUB_API_KEY" ] && echo '✅ 已配置' || echo '⚪ 未配置')"
           if [ -n "$LONGBRIDGE_APP_KEY" ] && [ -n "$LONGBRIDGE_APP_SECRET" ] && [ -n "$LONGBRIDGE_ACCESS_TOKEN" ]; then
             echo "  Longbridge: ✅ 已配置（Legacy API Key）"
           elif [ -n "$LONGBRIDGE_OAUTH_CLIENT_ID" ] || { [ -n "$LONGBRIDGE_APP_KEY" ] && [ -z "$LONGBRIDGE_ACCESS_TOKEN" ]; }; then
@@ -574,6 +599,7 @@ jobs:
           esac
           echo ""
           echo "【通知渠道】"
+          echo "  邮件推送: $([ -n "$EMAIL_SENDER" ] && [ -n "$EMAIL_PASSWORD" ] && echo '✅ 已配置' || echo '⚪ 未配置')"
           echo "  PushPlus: $([ -n "$PUSHPLUS_TOKEN" ] && echo '✅ 已配置' || echo '⚪ 未配置')"
           echo "  ntfy: $([ -n "$NTFY_URL" ] && echo '✅ 已配置' || echo '⚪ 未配置')"
           echo "  Gotify: $([ -n "$GOTIFY_URL" ] && [ -n "$GOTIFY_TOKEN" ] && echo '✅ 已配置' || echo '⚪ 未配置')"
